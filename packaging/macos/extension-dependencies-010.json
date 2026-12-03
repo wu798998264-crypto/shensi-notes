@@ -5,7 +5,7 @@
   "apps/desktop/server.mjs": "7f8799b8ffb74355e115ecdbacde5e91fab80e488f492d9b8787e2b38456ab97",
   "apps/desktop/session-persistence.mjs": "5661de5a3875c07d8eb0bf4b9e3031c8633f52f40158dce141f7231fae74b804",
   "packages/core/src/json-store.mjs": "3b10e606e60329219c93e51f66caf5c6cc6b4714d3e49d2d2e6c0de4fdde3f0c",
-  "packages/core/src/native-extension-specs.mjs": "3f4e0ae8b0fb0e110836881925ff61dcad659d58fe234b3927981160ff2f0721",
+  "packages/core/src/native-extension-specs.mjs": "7f02aafb247b713f89fa416bf96ac60a8eb2610e023d9ad3e68b953bfba8966d",
   "packages/core/src/native-extensions.mjs": "6fb23b69e307f3a413ba5f2266455a45343ca7fbf69b37b3a8a5f0cdd28cfbb5",
   "packages/official/catalog.mjs": "d1bd448afe4c79796fe9efd5477265d8f1b956bb89a54e68c5e23ffd8138cf46",
   "packages/official/host.mjs": "85ee32eeedb8ba0729eac57b973846cbcf530b9e0d90e015104de1d2a8f6f924",

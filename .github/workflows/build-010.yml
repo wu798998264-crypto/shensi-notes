@@ -6,7 +6,59 @@ on:
 permissions:
   contents: read
 jobs:
+  windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore and attach verified Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/releases/467353529" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.0\ttrue'
+          base=Shensi-Setup-0.0.58-20261128021111469-x64.exe
+          name=Shensi-Setup-0.1.0-20261203075303721-x64.exe
+          delta=win-delta-20261203075303721.zip
+          asset=$(gh api "$repo/releases/467353529/assets" --paginate --jq ".[] | select(.name==\"$delta\" and .state==\"uploaded\") | .id")
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "$repo/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$delta"
+          echo "cc3a56ae09da974b96d11e0db2a0da704d66b2c0560a3de4cd2ec21ba218c018  $delta" | sha256sum -c -
+          gh release download v0.0.58 --repo "$GITHUB_REPOSITORY" --pattern "$base"
+          echo "bf4229260830d9a93a8cb6daf768f1871816509764fccbc41e3dc4e8d1051e0b  $base" | sha256sum -c -
+          python3 packaging/macos/installer-delta-010.py restore "$base" "$delta" "$name"
+          hash=e81b169cc9e7e80d9ef4ec3a558737660e7dfc5fa803f10c14cb45aac7979282
+          echo "$hash  $name" | sha256sum -c -
+          remote=$(gh api "$repo/releases/467353529/assets" --paginate --jq ".[]|select(.name==\"$name\")|.digest")
+          if [[ -z "$remote" ]]; then gh release upload v0.1.0 "$name" --repo "$GITHUB_REPOSITORY"; fi
+          test "$(gh api "$repo/releases/467353529/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.digest")" = "sha256:$hash"
+  source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # GitHub requires write access to read a draft release.
+    steps:
+      - name: Verify exact draft input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=mac-input-20261203075303721.zip
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/467353529/assets" --paginate --jq ".[] | select(.name==\"$name\" and .state==\"uploaded\") | .id")
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$name"
+          echo "eaff3b800da1e2b2c9a87577868f8de0ecc6c288264d181e1784f21116716b3c  $name" | sha256sum -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-mac-input
+          compression-level: 0
+          retention-days: 2
+          path: mac-input-20261203075303721.zip
   package:
+    needs: source
     strategy:
       fail-fast: false
       matrix:
@@ -33,17 +85,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-mac-input
+          path: build/macos-release/download
       - name: Extract frozen 0.1.0 application
         run: |
           set -euo pipefail
           mkdir -p "$WORK/download" "$WORK/extracted"
-          name=Shensi-Setup-0.1.0-20261203055947422-x64.exe
-          gh release download v0.1.0 --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$WORK/download"
-          echo "e4531b0a3a741a29eb8ba706b69d0b5c00a762b8515d5ce3cfb8eb307d58c420  $WORK/download/$name" | shasum -a 256 -c -
-          seven="$(command -v 7zz || command -v 7z)"
-          "$seven" e "$WORK/download/$name" "-o$WORK/download" '*app-64.7z' -r -y
-          "$seven" x "$WORK/download/app-64.7z" "-o$WORK/extracted" 'resources/app/*' -y
-          node packaging/macos/prepare-010.mjs "$WORK/extracted/resources/app" "$WORK" "$ARCH"
+          name=mac-input-20261203075303721.zip
+          echo "eaff3b800da1e2b2c9a87577868f8de0ecc6c288264d181e1784f21116716b3c  $WORK/download/$name" | shasum -a 256 -c -
+          unzip -q "$WORK/download/$name" -d "$WORK/extracted"
+          node packaging/macos/prepare-010.mjs "$WORK/extracted" "$WORK" "$ARCH"
       - name: Prepare native runtime and application icon
         run: |
           set -euo pipefail
@@ -75,3 +128,29 @@ jobs:
             build/macos-release/dist-${{ matrix.arch }}/Shensi-*.dmg
             build/macos-release/dist-${{ matrix.arch }}/SHA256SUMS
           if-no-files-found: error
+  upload-draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+      - name: Verify both images and attach to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/467353529" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.0\ttrue'
+          for arch in arm64 x64; do
+            file="Shensi-0.1.0-$arch.dmg"
+            (cd "installer-$arch"; sha256sum -c SHA256SUMS)
+            local_hash=$(sha256sum "installer-$arch/$file" | cut -d' ' -f1)
+            remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/467353529/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            if [[ -z "$remote_hash" ]]; then
+              gh release upload v0.1.0 "installer-$arch/$file" --repo "$GITHUB_REPOSITORY"
+              remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/467353529/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            fi
+            test "$remote_hash" = "sha256:$local_hash"
+          done

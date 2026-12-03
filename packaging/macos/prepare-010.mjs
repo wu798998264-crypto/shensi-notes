@@ -7,7 +7,7 @@ assert(sourceArg&&workArg&&['arm64','x64'].includes(arch));
 const source=resolve(sourceArg),work=resolve(workArg),app=join(work,'app');
 const json=async p=>JSON.parse(await readFile(p));
 const pkg=await json(join(source,'package.json')),release=await json(join(source,'release-build.json'));
-assert.equal(pkg.name,'shensi-notes');assert.equal(pkg.version,'0.1.0');assert.equal(release.buildId,'20261203055947422');
+assert.equal(pkg.name,'shensi-notes');assert.equal(pkg.version,'0.1.0');assert.equal(release.buildId,'20261203075303721');
 const hash=b=>createHash('sha256').update(b).digest('hex');
 await mkdir(app);
 const exclude=new Set(['resources/thirdparty','resources/yunx/runtime/runtime','resources/dreamina-canvas/dreamina-canvas.exe']);
