@@ -11,8 +11,8 @@
 | Windows 电脑，Intel / AMD 64 位处理器 | [Windows 下载页](https://github.com/wu798998264-crypto/shensi-notes/releases/latest) | `Shensi-Setup-版本号-构建编号-x64.exe` |
 | Mac，Apple 芯片（M 系列） | [Apple 芯片 Mac 下载页](https://github.com/wu798998264-crypto/shensi-notes/releases/latest) | `Shensi-版本号-arm64.dmg` |
 | Mac，Intel 处理器 | [Intel Mac 下载页](https://github.com/wu798998264-crypto/shensi-notes/releases/latest) | `Shensi-版本号-x64.dmg` |
-| Android 手机 / 平板 | [已发布的 Android 测试版 0.0.13-test.13](https://github.com/wu798998264-crypto/shensi-notes-mobile/releases/tag/v0.0.13-test.13) | `.apk`；这是测试版，版本号与桌面端独立 |
-| iPhone / iPad | 暂未发布，待完成 Apple 签名 | 暂无可安装包 |
+| Android 手机 / 平板 | [Android 测试版 0.0.14-test.14](https://github.com/wu798998264-crypto/shensi-notes-mobile/releases/download/v0.0.14-test.14/Shensi-Notes-Android-0.0.14-test.14.apk) | 下载 APK 后可覆盖更新同签名连接版 |
+| iPhone / iPad | [iOS 0.0.14 未签名 IPA](https://github.com/wu798998264-crypto/shensi-notes-mobile/releases/download/v0.0.14-test.14/Shensi-0.0.14-Unsigned.ipa) | 需自行签名后安装，暂无 TestFlight 版本 |
 
 不确定 Mac 类型：点击左上角 **苹果菜单 → 关于本机**；“芯片”为 Apple M 系列就选 **arm64**，“处理器”为 Intel 就选 **x64**。Mac 安装包不能用于 iPhone 或 iPad。
 
