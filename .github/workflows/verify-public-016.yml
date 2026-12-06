@@ -1,0 +1,32 @@
+name: Verify public Shensi 0.1.6 downloads
+on:
+  push:
+    branches: [antigravity/verify-release-016-20261206]
+    paths: ['.github/workflows/verify-public-016.yml', 'packaging/release-016/SHA256SUMS.txt']
+permissions:
+  contents: read
+jobs:
+  anonymous-downloads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download all public artifacts and compare to the frozen manifest
+        run: |
+          set -euo pipefail
+          base=https://github.com/wu798998264-crypto/shensi-notes/releases/download/v0.1.6
+          expected="$GITHUB_WORKSPACE/packaging/release-016/SHA256SUMS.txt"
+          work=$(mktemp -d)
+          cd "$work"
+          # No authorization or cookies on these HTTP requests.
+          curl -q -fsSL --proto '=https' --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          cmp "$expected" SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 6
+          while read -r hash name; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ && "$name" =~ ^[a-zA-Z0-9_.-]+$ ]]
+            curl -q -fsSL --proto '=https' --retry 3 "$base/$name" -o "$name"
+          done < SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sha256sum SHA256SUMS.txt
