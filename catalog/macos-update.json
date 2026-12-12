@@ -1,21 +1,21 @@
 {
   "appId": "shensi-notes",
-  "version": "0.1.10",
-  "buildId": "20261211103316951",
+  "version": "0.1.11",
+  "buildId": "20261212161808380",
   "downloads": [
     {
       "platform": "darwin",
       "arch": "arm64",
-      "url": "https://github.com/wu798998264-crypto/shensi-notes/releases/download/v0.1.10/Shensi-0.1.10-arm64.dmg",
-      "sha256": "ce5b6908cea16a7876aee5ccf5c6a34c80a21b4c3c3e5243208aa4314f596bef",
-      "sizeBytes": 496347050
+      "url": "https://github.com/wu798998264-crypto/shensi-notes/releases/download/v0.1.11/Shensi-0.1.11-arm64.dmg",
+      "sha256": "f0a464121568858bd8ecf353b5e372a1c5b92e87e61eb31c31fc20e6eb288fe4",
+      "sizeBytes": 496362644
     },
     {
       "platform": "darwin",
       "arch": "x64",
-      "url": "https://github.com/wu798998264-crypto/shensi-notes/releases/download/v0.1.10/Shensi-0.1.10-x64.dmg",
-      "sha256": "f58c4189697923725017c64659aaa72ce96ebc18193ff6b0e5b6ca5416d1b91d",
-      "sizeBytes": 528602169
+      "url": "https://github.com/wu798998264-crypto/shensi-notes/releases/download/v0.1.11/Shensi-0.1.11-x64.dmg",
+      "sha256": "ad210ae83ef39af1f5de16a3df34ccc3c5b20e73b5543339c0e509482d8c4d7b",
+      "sizeBytes": 528702111
     }
   ]
 }
