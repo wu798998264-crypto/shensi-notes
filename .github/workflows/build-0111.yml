@@ -1,0 +1,162 @@
+name: Package Shensi 0.1.11
+on:
+  push:
+    branches: [codex/macos-release-0111-20261213]
+    paths: ['.github/workflows/build-0111.yml', 'packaging/macos/*0111*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore and attach verified Windows installer and extract frozen app for macOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/releases/479629351" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.11\ttrue'
+          base=Shensi-Setup-0.1.10-20261211103316951-x64.exe
+          name=Shensi-Setup-0.1.11-20261212161808380-x64.exe
+          delta=win-delta-20261212161808380.zip
+          asset=$(gh api "$repo/releases/479629351/assets" --paginate --jq ".[] | select(.name==\"$delta\" and .state==\"uploaded\") | .id")
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "$repo/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$delta"
+          echo "9b5ce71ec574af3bf0e7be5a4f2147fa456dc5117b4aa750171eecf562791c81  $delta" | sha256sum -c -
+          gh release download v0.1.10 --repo "$GITHUB_REPOSITORY" --pattern "$base"
+          echo "beda6aa8743d8d5523c3d7796be7634d178de27f4b3fd6194ae896606cedfc7f  $base" | sha256sum -c -
+          python3 packaging/macos/installer-delta-010.py restore "$base" "$delta" "$name"
+          hash=927263b3fa96a686791b814a8c23f7d9117bae37cfa971b9b6c37eed3feef0c2
+          echo "$hash  $name" | sha256sum -c -
+          remote=$(gh api "$repo/releases/479629351/assets" --paginate --jq ".[]|select(.name==\"$name\")|.digest")
+          if [[ -z "$remote" ]]; then gh release upload v0.1.11 "$name" --repo "$GITHUB_REPOSITORY"; fi
+          test "$(gh api "$repo/releases/479629351/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.digest")" = "sha256:$hash"
+          mkdir -p unpack-nsis unpack-payload
+          7z x "$name" -ounpack-nsis -y >/dev/null
+          nested=$(find unpack-nsis -name '*.7z' | head -n 1)
+          test -n "$nested"
+          7z x "$nested" -ounpack-payload -y >/dev/null
+          python3 - <<'PY'
+          import pathlib, zipfile
+          src = pathlib.Path('unpack-payload/resources/app')
+          out = pathlib.Path('mac-input-20261212161808380.zip')
+          exclude_prefixes = ('resources/thirdparty/', 'resources/yunx/runtime/runtime/', 'resources/dreamina-canvas/dreamina-canvas.exe', 'node_modules/')
+          with zipfile.ZipFile(out, 'x', zipfile.ZIP_DEFLATED) as z:
+              for top in ['apps', 'packages', 'resources', 'package.json', 'release-build.json', 'bundled-extensions.json']:
+                  p = src / top
+                  if p.is_file():
+                      z.write(p, top)
+                  elif p.is_dir():
+                      for f in sorted(p.rglob('*')):
+                          if not f.is_file(): continue
+                          rel = f.relative_to(src).as_posix()
+                          if any(rel == ex.rstrip('/') or rel.startswith(ex) for ex in exclude_prefixes): continue
+                          if rel.lower().endswith(('.exe', '.dll', '.pyd', '.bat', '.cmd')): continue
+                          z.write(f, rel)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-mac-input-0111
+          compression-level: 0
+          retention-days: 2
+          path: mac-input-20261212161808380.zip
+  package:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15, macho: arm64 }
+          - { arch: x64, runner: macos-15-intel, macho: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCH: ${{ matrix.arch }}
+      MACHO: ${{ matrix.macho }}
+      WORK: build/macos-release
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-mac-input-0111
+          path: build/macos-release/download
+      - name: Extract frozen 0.1.11 application
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/download" "$WORK/extracted"
+          unzip -q "$WORK/download/mac-input-20261212161808380.zip" -d "$WORK/extracted"
+          node packaging/macos/prepare-0111.mjs "$WORK/extracted" "$WORK" "$ARCH"
+      - name: Prepare native runtime and application icon
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          bash packaging/macos/prepare-runtime.sh "$WORK" "$ARCH"
+          mkdir -p build/mac/icon.iconset
+          "$WORK/runtime/chushou-runtime/bin/python3" -I -B -c "import sys,runpy;sys.path.insert(0,'$WORK/runtime/chushou-runtime/packages');sys.argv=['prepare-icon.py','$WORK/app/packages/ui/logo.png','build/mac/dock-icon.png'];runpy.run_path('packaging/macos/prepare-icon.py',run_name='__main__')"
+          for s in 16 32 128 256 512; do
+            sips -z "$s" "$s" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}.png" >/dev/null
+            d=$((s * 2)); sips -z "$d" "$d" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns build/mac/icon.iconset -o build/mac/icon.icns
+      - name: Build DMG and record package integrity
+        run: |
+          set -euo pipefail
+          npx --no-install electron-builder --mac dmg --"$ARCH" --publish never --config "$WORK/builder.json"
+          cd "$WORK/dist-$ARCH"
+          app="$(find . -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.11
+          lipo "$app/Contents/MacOS/神思" -verify_arch "$MACHO"
+          codesign --verify --deep --strict "$app"
+          hdiutil verify "Shensi-0.1.11-$ARCH.dmg"
+          shasum -a 256 "Shensi-0.1.11-$ARCH.dmg" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.arch }}
+          compression-level: 0
+          path: |
+            build/macos-release/dist-${{ matrix.arch }}/Shensi-*.dmg
+            build/macos-release/dist-${{ matrix.arch }}/SHA256SUMS
+          if-no-files-found: error
+  upload-draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+      - name: Verify both images and attach to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/479629351" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.11\ttrue'
+          for arch in arm64 x64; do
+            file="Shensi-0.1.11-$arch.dmg"
+            (cd "installer-$arch"; sha256sum -c SHA256SUMS)
+            local_hash=$(sha256sum "installer-$arch/$file" | cut -d' ' -f1)
+            remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/479629351/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            if [[ -z "$remote_hash" ]]; then
+              gh release upload v0.1.11 "installer-$arch/$file" --repo "$GITHUB_REPOSITORY"
+              remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/479629351/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            fi
+            test "$remote_hash" = "sha256:$local_hash"
+          done
