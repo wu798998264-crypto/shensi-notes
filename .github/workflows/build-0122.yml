@@ -1,0 +1,211 @@
+name: Package Shensi 0.1.22
+on:
+  push:
+    branches: [codex/macos-release-0122-20261223]
+    paths: ['.github/workflows/build-0122.yml', 'packaging/macos/*0122*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore and attach verified Windows installer and extract frozen app for macOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/releases/494698477" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.22\ttrue'
+          base=Shensi-Setup-0.1.13-20261213135436302-x64.exe
+          name=Shensi-Setup-0.1.22-20261223104747396-x64.exe
+          delta=win-delta-20261223104747396.zip
+          asset=$(gh api "$repo/releases/494698477/assets" --paginate --jq ".[] | select(.name==\"$delta\" and .state==\"uploaded\") | .id")
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "$repo/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$delta"
+          echo "3c80e0fb32faec34e2abcce2e3665b39349a779a09b7545b985116aef0d4b8b8  $delta" | sha256sum -c -
+          gh release download v0.1.13 --repo "$GITHUB_REPOSITORY" --pattern "$base"
+          echo "9038c73c0b81bfcbddaf87ef5040b3e75c036625313007b3fe3ab0cb61c6295d  $base" | sha256sum -c -
+          python3 packaging/macos/installer-delta-010.py restore "$base" "$delta" "$name"
+          hash=95165b37e828d149d7ca2e0f9cb5b876d791896bfc266b30f51d4a35763f52a3
+          echo "$hash  $name" | sha256sum -c -
+          remote=$(gh api "$repo/releases/494698477/assets" --paginate --jq ".[]|select(.name==\"$name\")|.digest")
+          if [[ -z "$remote" ]]; then gh release upload v0.1.22 "$name" --repo "$GITHUB_REPOSITORY"; fi
+          test "$(gh api "$repo/releases/494698477/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.digest")" = "sha256:$hash"
+          mkdir -p unpack-nsis unpack-payload
+          7z x "$name" -ounpack-nsis -y >/dev/null
+          nested=$(find unpack-nsis -name '*.7z' | head -n 1)
+          test -n "$nested"
+          7z x "$nested" -ounpack-payload -y >/dev/null
+          python3 - <<'PY'
+          import pathlib, zipfile
+          src = pathlib.Path('unpack-payload/resources/app')
+          out = pathlib.Path('mac-input-20261223104747396.zip')
+          exclude_prefixes = ('resources/thirdparty/', 'resources/yunx/runtime/runtime/', 'resources/dreamina-canvas/dreamina-canvas.exe', 'node_modules/')
+          with zipfile.ZipFile(out, 'x', zipfile.ZIP_DEFLATED) as z:
+              for top in ['apps', 'packages', 'resources', 'package.json', 'release-build.json', 'bundled-extensions.json']:
+                  p = src / top
+                  if p.is_file():
+                      z.write(p, top)
+                  elif p.is_dir():
+                      for f in sorted(p.rglob('*')):
+                          if not f.is_file(): continue
+                          rel = f.relative_to(src).as_posix()
+                          if any(rel == ex.rstrip('/') or rel.startswith(ex) for ex in exclude_prefixes): continue
+                          if rel.lower().endswith(('.exe', '.dll', '.pyd', '.bat', '.cmd')): continue
+                          z.write(f, rel)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-mac-input-0122
+          compression-level: 0
+          retention-days: 2
+          path: mac-input-20261223104747396.zip
+  package:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15, macho: arm64 }
+          - { arch: x64, runner: macos-15-intel, macho: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCH: ${{ matrix.arch }}
+      MACHO: ${{ matrix.macho }}
+      WORK: build/macos-release
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-mac-input-0122
+          path: build/macos-release/download
+      - name: Extract frozen 0.1.22 application
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/download" "$WORK/extracted"
+          unzip -q "$WORK/download/mac-input-20261223104747396.zip" -d "$WORK/extracted"
+          node packaging/macos/prepare-0122.mjs "$WORK/extracted" "$WORK" "$ARCH"
+      - name: Prepare native runtime and application icon
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          bash packaging/macos/prepare-runtime.sh "$WORK" "$ARCH"
+          mkdir -p build/mac/icon.iconset
+          "$WORK/runtime/chushou-runtime/bin/python3" -I -B -c "import sys,runpy;sys.path.insert(0,'$WORK/runtime/chushou-runtime/packages');sys.argv=['prepare-icon.py','$WORK/app/packages/ui/logo.png','build/mac/dock-icon.png'];runpy.run_path('packaging/macos/prepare-icon.py',run_name='__main__')"
+          for s in 16 32 128 256 512; do
+            sips -z "$s" "$s" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}.png" >/dev/null
+            d=$((s * 2)); sips -z "$d" "$d" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns build/mac/icon.iconset -o build/mac/icon.icns
+      - name: Build DMG and record package integrity
+        run: |
+          set -euo pipefail
+          npx --no-install electron-builder --mac dmg --"$ARCH" --publish never --config "$WORK/builder.json"
+          cd "$WORK/dist-$ARCH"
+          app="$(find . -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.22
+          lipo "$app/Contents/MacOS/神思" -verify_arch "$MACHO"
+          codesign --verify --deep --strict "$app"
+          (
+            cd "$app/Contents/Resources/app"
+            shasum -a 256 -c - <<'SHENSI_CHECKSUMS'
+          68738efb68f10111c68a92b1792cb78c80d00c1632365cb09f21669fc5be7d59  apps/desktop/server.mjs
+          a876e308d0364cb6e327d0570988459afc2f44c960ff07ee3cf56352e2c2e20f  packages/core/src/loopback-listener.mjs
+          5dc9be06d821c445f92f90c6cb9bed8542843598074950aa47e3e61f1f78ca20  packages/official/agent.mjs
+          8dc02b3ca950b3bfc58253252b63761deca8f9fee867861568dcfc8c0051166c  packages/official/canvas-material-repair.mjs
+          25f004a2e616b4284df1bb5318d81201db91bdcf345f8c74946084849c1b5e7e  packages/official/canvas-original-resource.mjs
+          10cfb2f4ff3e662c59e7174baad19bc52671c5f51ecbfe010884dc162e78f98f  packages/official/canvas-reference-coordinator.mjs
+          7df19fbfb14d8d42aa72465a5a1f98789df5c4bbd8ee9e722fe7bc527b3f29ed  packages/official/canvas-video-reference.mjs
+          94f2b351d81d2e9e26cbcbf469be4dae8df827c6b2820f4725f2379cf34da674  packages/official/catalog-refresh.mjs
+          0ec41ec42946c20cc196d165f2bd581c88a124bbd14fbdb01bf036ed2a460ba8  packages/official/chat-turns.mjs
+          11228d99b6f7f4415e44ac2c575ba5f52b58044962997a37aa95fed2db49dd0b  packages/official/chat.mjs
+          638465aa25cf32b38ec3e29d7d2745a0853c5b304b6b0f53f22b2762db0e707f  packages/official/conversation-history-pages.mjs
+          ae1ba08a17df4a185207965a40c08941e8ab6d38d24dccf9514ff1f96de79414  packages/official/local-text-relay.mjs
+          df31c88e81c55d940317df78c45bdc788d16164294ad96642d6722a7f0165553  packages/official/media-router.mjs
+          4cb1cce0f719c61c3ffb111f62149dfe7fbb12f5f069e54e0abb51c043714b72  packages/official/media.mjs
+          0b6ccd6a8aa098ad7bb058da97778d204c5050509c760a59f2920f2401b809d1  packages/official/model-catalog.mjs
+          46570fcaededd5e532985662695660be942bcf8c24380782a8950d4cf5ff7798  packages/official/models.mjs
+          f90edd8738eb3049c1c457c360fb9b2515c75569156d88304f8724ba30fa5a9c  packages/official/text-model-limits.mjs
+          e8ae46b2b43aed19439186217861c264c5f178829da0aecb290548eda7184041  packages/official/tool-progress-guard.mjs
+          ffb79b02f42f17d80e7102177633864215f86412cd7e5edbebd1c0003d168b33  packages/official/turn-context-budget.mjs
+          c1db5f610d54cc22cd1b09c4debc59daf9967c02bf52a645e9ae7c79bf10bcff  packages/official/legacy/media-provider-poll-policy.js
+          ab4e06013ee521ad4c103f5b982a8fc9ad4b9f7e81c3031ccb8d1fbe9514298f  packages/official/legacy/server/adapters.mjs
+          727beff0c5c48be0390e6389584c5a4c9078b8516d158d0d853fe5cf1da2faef  packages/official/legacy/server/agent-runner-launch.mjs
+          6af5eb6d54eefd8c6d0bacbd02054afa44a5dd9b897cc763ea2e484af2301677  packages/official/legacy/server/claude-code-agent-runner.mjs
+          cdc55348c359d247f0211ee7a6446cbbc18d01a6820f647629ca32d88a1ce44f  packages/official/legacy/server/codex-api-agent-runtime.mjs
+          7d3b6dd0fe1966d94c759e85f16ba7b0ab2f4cef54883eb7e14d6bad893d49b5  packages/official/legacy/server/codex-provider-bridge.mjs
+          7f45ad7250bd95b1acde4674744d7c70f7b3ff3c9699d26e77b4fb84a1954c46  packages/official/legacy/server/codex-workspace-tools.mjs
+          f46425cd5f4e1e6a241eddc515f98478ae51c06c3a7f808af6d04fd387b903a4  packages/official/legacy/server/conversation-agent-mcp.mjs
+          8eb130b2bd050555e843688168af9f10d0106c8f74cac9963b11b84fc924af0a  packages/official/legacy/server/deepseek-opencode-agent-runner.mjs
+          9ff113345dfa745408d5b99982ab2ae2c8759750700ad0543cd20d15e359e1c5  packages/official/legacy/server/effective-agent-timeout.mjs
+          69b4086e5d0e1ca190371f7c5b0e3a4b8b22d77ea587fea81c15251b4e474a8d  packages/official/legacy/server/external-cli-agent-runner.mjs
+          1a9c6b453c72eb77ce4f2bd72e7c861ec25ecee02ab6dcff4c5d2439cfb13983  packages/official/legacy/server/generation-job-store.mjs
+          765c64e0c1035786f140c26ec8f461aa70970414793a6f1a35d12daeb7b60c2d  packages/official/legacy/server/media-generation-worker.mjs
+          ac3c56b7581fae48fa48cf938c85c5151db8b88594b353e2217d59feaca4d7ce  packages/official/legacy/server/media-observation-policy.mjs
+          9cc9dc4224b5259e0822f80edfc665924615fae72d56266c55b30f7c3b1f1fc0  packages/official/legacy/server/media-submission-recovery.mjs
+          fda9fd5d7e5acedee34e42c1e00a7b0fc9b074d782e47e4efeb15ae1179ab97f  packages/official/legacy/server/public-chat-response.mjs
+          22d6e9a2b85ae66b7174407d71aa3a7bf2dcca2d04a118533112e5989c37659f  packages/official/legacy/server/workbuddy-desktop-bridge.mjs
+          9b6e51f5e21532d74204fb599f5975a9dee8780f39c6b9a561f368f31b7c2499  packages/official/legacy/server/workbuddy-model-catalog.mjs
+          d27646c058f7d9d391ad136fe5eebe32211cd3b7386a58717abc4535e0520e79  packages/ui/canvas-material-repair.js
+          48a9eb178dc4af7967af7eaf5d3b99a4d9d6520b6bffa2d24566afa7567b45ef  packages/ui/chat-layout.css
+          2cfea1a197a797dadc16737af99bb5063d033473a8e804462dbb689fe13b599e  packages/ui/chat-layout.js
+          c940c51bade3c88f4f9d5d9968aaeecfda7a242d30adaaddb18e100942693a1b  packages/ui/media-card-job.js
+          89824fe3e28c3d21f4a6b205de8ac534eeb7ecabf724008459e718902536a626  packages/ui/media-task-policy.js
+          d48446adc2a2e3a30569c74c7b54bb15c352c9a84fb76bf0472ba3b419e4f03e  packages/ui/media-ui.js
+          d7bc90ae1186342413d451932b5a78da7875ba168aac7c8d505175dd51270a58  packages/ui/text-model-selection.js
+          SHENSI_CHECKSUMS
+          )
+          hdiutil verify "Shensi-0.1.22-$ARCH.dmg"
+          shasum -a 256 "Shensi-0.1.22-$ARCH.dmg" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.arch }}
+          compression-level: 0
+          path: |
+            build/macos-release/dist-${{ matrix.arch }}/Shensi-*.dmg
+            build/macos-release/dist-${{ matrix.arch }}/SHA256SUMS
+          if-no-files-found: error
+  upload-draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+      - name: Verify both images and attach to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/494698477" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.22\ttrue'
+          for arch in arm64 x64; do
+            file="Shensi-0.1.22-$arch.dmg"
+            (cd "installer-$arch"; sha256sum -c SHA256SUMS)
+            local_hash=$(sha256sum "installer-$arch/$file" | cut -d' ' -f1)
+            remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/494698477/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            if [[ -z "$remote_hash" ]]; then
+              gh release upload v0.1.22 "installer-$arch/$file" --repo "$GITHUB_REPOSITORY"
+              remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/494698477/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            fi
+            test "$remote_hash" = "sha256:$local_hash"
+          done
