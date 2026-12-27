@@ -10,7 +10,7 @@ jobs:
     name: Recheck original Windows installer and frozen Mac input
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - name: Check the existing draft, approved Windows bytes and original input archive
