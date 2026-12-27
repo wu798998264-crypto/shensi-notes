@@ -7,72 +7,69 @@ permissions:
   contents: read
 jobs:
   windows:
+    name: Recheck original Windows installer and frozen Mac input
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Restore and attach verified Windows installer and extract frozen app for macOS
+      - name: Check the existing draft, approved Windows bytes and original input archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           test "$(gh api "$repo/releases/499950309" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.24\ttrue'
-          base=Shensi-Setup-0.1.13-20261213135436302-x64.exe
           name=Shensi-Setup-0.1.24-20261227125410204-x64.exe
-          delta=win-delta-20261227125410204.zip
-          asset=$(gh api "$repo/releases/499950309/assets" --paginate --jq ".[] | select(.name==\"$delta\" and .state==\"uploaded\") | .id")
-          [[ "$asset" =~ ^[0-9]+$ ]]
-          gh api "$repo/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$delta"
-          echo "6825356ca1a4de9d7d5243faaed755c823f891faa99db52a8ce6b0ac1d80ac2b  $delta" | sha256sum -c -
-          gh release download v0.1.13 --repo "$GITHUB_REPOSITORY" --pattern "$base"
-          echo "9038c73c0b81bfcbddaf87ef5040b3e75c036625313007b3fe3ab0cb61c6295d  $base" | sha256sum -c -
-          python3 packaging/macos/installer-delta-010.py restore "$base" "$delta" "$name"
-          hash=4de8133b446148fb1852f684cb5d7952097655fe6e3a0a1954c9cb30d29c13e3
-          echo "$hash  $name" | sha256sum -c -
-          remote=$(gh api "$repo/releases/499950309/assets" --paginate --jq ".[]|select(.name==\"$name\")|.digest")
-          if [[ -z "$remote" ]]; then gh release upload v0.1.24 "$name" --repo "$GITHUB_REPOSITORY"; fi
-          test "$(gh api "$repo/releases/499950309/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.digest")" = "sha256:$hash"
-          mkdir -p unpack-nsis unpack-payload
-          7z x "$name" -ounpack-nsis -y >/dev/null
-          nested=$(find unpack-nsis -name '*.7z' | head -n 1)
-          test -n "$nested"
-          7z x "$nested" -ounpack-payload -y >/dev/null
-          python3 - <<'PY'
-          import pathlib, zipfile
-          src = pathlib.Path('unpack-payload/resources/app')
-          out = pathlib.Path('mac-input-20261227125410204.zip')
-          exclude_prefixes = ('resources/thirdparty/', 'resources/yunx/runtime/runtime/', 'resources/dreamina-canvas/dreamina-canvas.exe', 'node_modules/')
-          with zipfile.ZipFile(out, 'x', zipfile.ZIP_DEFLATED) as z:
-              for top in ['apps', 'packages', 'resources', 'package.json', 'release-build.json', 'bundled-extensions.json']:
-                  p = src / top
-                  if p.is_file():
-                      z.write(p, top)
-                  elif p.is_dir():
-                      for f in sorted(p.rglob('*')):
-                          if not f.is_file(): continue
-                          rel = f.relative_to(src).as_posix()
-                          if any(rel == ex.rstrip('/') or rel.startswith(ex) for ex in exclude_prefixes): continue
-                          if rel.lower().endswith(('.exe', '.dll', '.pyd', '.bat', '.cmd')): continue
-                          z.write(f, rel)
-          PY
+          id=$(gh api "$repo/releases/499950309/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.id")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "$repo/releases/assets/$id" -H 'Accept: application/octet-stream' > "$name"
+          echo "4de8133b446148fb1852f684cb5d7952097655fe6e3a0a1954c9cb30d29c13e3  $name" | sha256sum -c -
+          test "$(gh api "$repo/actions/artifacts/17997052524" --jq '[.workflow_run.id,.name,.expired]|@tsv')" = $'52163503101\tfrozen-mac-input-0124\tfalse'
+          gh api "$repo/actions/artifacts/17997052524/zip" > original-input.zip
+          echo 'b7d9eb92a2208e01702e103be756df847324af11bbedda98da4d0338d0af9ab0  original-input.zip' | sha256sum -c -
+          unzip -q original-input.zip mac-input-20261227125410204.zip
       - uses: actions/upload-artifact@v4
         with:
           name: frozen-mac-input-0124
           compression-level: 0
           retention-days: 2
           path: mac-input-20261227125410204.zip
+          if-no-files-found: error
+  prior-intel:
+    name: Recheck original signed Intel image and checksum
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify original run, archive and DMG before reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/actions/jobs/161302003734" --jq '[.run_id,.head_sha,.conclusion]|@tsv')" = $'52163503101\taff46b14620fe101a36ec51d2b4882b4cc06bf40\tsuccess'
+          test "$(gh api "$repo/actions/artifacts/17998195616" --jq '[.workflow_run.id,.name,.expired]|@tsv')" = $'52163503101\tinstaller-x64\tfalse'
+          gh api "$repo/actions/artifacts/17998195616/zip" > original-installer.zip
+          echo '814beb2785d6cd77a066650a6f94aff41a4680fa6c1a1093e4e6ebca30eb20ad  original-installer.zip' | sha256sum -c -
+          unzip -q original-installer.zip Shensi-0.1.24-x64.dmg SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-x64
+          compression-level: 0
+          path: |
+            Shensi-0.1.24-x64.dmg
+            SHA256SUMS
+          if-no-files-found: error
   package:
     needs: windows
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64, runner: macos-15, macho: arm64 }
-          - { arch: x64, runner: macos-15-intel, macho: x86_64 }
+          - { arch: arm64, runner: macos-26, macho: arm64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -147,7 +144,7 @@ jobs:
             build/macos-release/dist-${{ matrix.arch }}/SHA256SUMS
           if-no-files-found: error
   upload-draft:
-    needs: package
+    needs: [package, prior-intel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
