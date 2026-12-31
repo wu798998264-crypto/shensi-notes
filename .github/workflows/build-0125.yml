@@ -1,0 +1,380 @@
+name: Package Shensi 0.1.25
+on:
+  push:
+    branches: [codex/macos-release-0125-20261231]
+    paths: ['.github/workflows/build-0125.yml', 'packaging/macos/*0125*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore and attach verified Windows installer and extract frozen app for macOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/releases/505363938" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.25\ttrue'
+          base=Shensi-Setup-0.1.13-20261213135436302-x64.exe
+          name=Shensi-Setup-0.1.25-20261231024548260-x64.exe
+          delta=win-delta-20261231024548260.zip
+          asset=$(gh api "$repo/releases/505363938/assets" --paginate --jq ".[] | select(.name==\"$delta\" and .state==\"uploaded\") | .id")
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api "$repo/releases/assets/$asset" -H 'Accept: application/octet-stream' > "$delta"
+          echo "bd3c69c63ac8607df20b0a709c4e9b40708f4916c82963f907240b0b9ca05b0e  $delta" | sha256sum -c -
+          gh release download v0.1.13 --repo "$GITHUB_REPOSITORY" --pattern "$base"
+          echo "9038c73c0b81bfcbddaf87ef5040b3e75c036625313007b3fe3ab0cb61c6295d  $base" | sha256sum -c -
+          python3 packaging/macos/installer-delta-010.py restore "$base" "$delta" "$name"
+          hash=0f332fc8cb2ac3d347fe73f7ae2cc602953dfcf1e95650d3fb40273478d75add
+          echo "$hash  $name" | sha256sum -c -
+          remote=$(gh api "$repo/releases/505363938/assets" --paginate --jq ".[]|select(.name==\"$name\")|.digest")
+          if [[ -z "$remote" ]]; then gh release upload v0.1.25 "$name" --repo "$GITHUB_REPOSITORY"; fi
+          test "$(gh api "$repo/releases/505363938/assets" --paginate --jq ".[]|select(.name==\"$name\" and .state==\"uploaded\")|.digest")" = "sha256:$hash"
+          mkdir -p unpack-nsis unpack-payload
+          7z x "$name" -ounpack-nsis -y >/dev/null
+          nested=$(find unpack-nsis -name '*.7z' | head -n 1)
+          test -n "$nested"
+          7z x "$nested" -ounpack-payload -y >/dev/null
+          python3 - <<'PY'
+          import pathlib, zipfile
+          src = pathlib.Path('unpack-payload/resources/app')
+          out = pathlib.Path('mac-input-20261231024548260.zip')
+          exclude_prefixes = ('resources/thirdparty/', 'resources/yunx/runtime/runtime/', 'resources/dreamina-canvas/dreamina-canvas.exe', 'node_modules/')
+          with zipfile.ZipFile(out, 'x', zipfile.ZIP_DEFLATED) as z:
+              for top in ['apps', 'packages', 'resources', 'package.json', 'release-build.json', 'bundled-extensions.json']:
+                  p = src / top
+                  if p.is_file():
+                      z.write(p, top)
+                  elif p.is_dir():
+                      for f in sorted(p.rglob('*')):
+                          if not f.is_file(): continue
+                          rel = f.relative_to(src).as_posix()
+                          if any(rel == ex.rstrip('/') or rel.startswith(ex) for ex in exclude_prefixes): continue
+                          if rel.lower().endswith(('.exe', '.dll', '.pyd', '.bat', '.cmd')): continue
+                          z.write(f, rel)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-mac-input-0125
+          compression-level: 0
+          retention-days: 2
+          path: mac-input-20261231024548260.zip
+  package:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-26, macho: arm64 }
+          - { arch: x64, runner: macos-15-intel, macho: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCH: ${{ matrix.arch }}
+      MACHO: ${{ matrix.macho }}
+      WORK: build/macos-release
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-mac-input-0125
+          path: build/macos-release/download
+      - name: Extract frozen 0.1.25 application
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/download" "$WORK/extracted"
+          unzip -q "$WORK/download/mac-input-20261231024548260.zip" -d "$WORK/extracted"
+          node packaging/macos/prepare-0125.mjs "$WORK/extracted" "$WORK" "$ARCH"
+      - name: Prepare native runtime and application icon
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          bash packaging/macos/prepare-runtime.sh "$WORK" "$ARCH"
+          mkdir -p build/mac/icon.iconset
+          "$WORK/runtime/chushou-runtime/bin/python3" -I -B -c "import sys,runpy;sys.path.insert(0,'$WORK/runtime/chushou-runtime/packages');sys.argv=['prepare-icon.py','$WORK/app/packages/ui/logo.png','build/mac/dock-icon.png'];runpy.run_path('packaging/macos/prepare-icon.py',run_name='__main__')"
+          for s in 16 32 128 256 512; do
+            sips -z "$s" "$s" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}.png" >/dev/null
+            d=$((s * 2)); sips -z "$d" "$d" build/mac/dock-icon.png --out "build/mac/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns build/mac/icon.iconset -o build/mac/icon.icns
+      - name: Build DMG and record package integrity
+        run: |
+          set -euo pipefail
+          npx --no-install electron-builder --mac dmg --"$ARCH" --publish never --config "$WORK/builder.json"
+          cd "$WORK/dist-$ARCH"
+          app="$(find . -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.25
+          lipo "$app/Contents/MacOS/神思" -verify_arch "$MACHO"
+          codesign --verify --deep --strict "$app"
+          (
+            cd "$app/Contents/Resources/app"
+            shasum -a 256 -c - <<'SHENSI_CHECKSUMS'
+          b18e5a3da2d9fbc93cd09867978cf639563eb721b54f42b22d0f5864e034ce96  apps/desktop/runtime-paths.mjs
+          e9df4f9ba9b92f4b40d0de019910040f74ce5e0406e5560891f013b7fcfd60d5  apps/desktop/server.mjs
+          d8a36b911a166899d6696417a9a3f57e9a5db48ec6d1e8ee48b01b009c3d3a16  apps/desktop/video-transfer.mjs
+          ffd4e06141fa048c5297df7d940d7af3da70c0bb4626a2d613885cd661a4def1  packages/core/legacy/agent-engine-registry.js
+          1e3d15726e7478d517f416a3c58a792b05ca21fc030ef036a535a21e88316966  packages/core/legacy/agent-permission-policy.js
+          7b15581a8c71747a730561abc5c40f32d18970d323b82d5a915697112571bede  packages/core/legacy/custom-theme.js
+          fc94b546332728d95c77e6ff7b7e22e0b5552cbbcd2732c479cd739493eb83e6  packages/core/legacy/document-markdown-serialize.js
+          9dfe425f500f67815a553e392c762301398c8a10ea6a2eea5e6b09969b78d56d  packages/core/legacy/document-tabs.js
+          e881d2ad85220a066e99ca166802183b9edad15f738c471910f0e9476f3362cc  packages/core/legacy/document-tree-factory.js
+          e30f8a7a2cd1a342aeb2de21c318d08d6c67309e9a114fe262a0ef4a991f4f2b  packages/core/legacy/document-tree.js
+          f80ac1bcde1d2923a06b37d02fddb169238cbf1f33e361d08d8858dba5d74936  packages/core/legacy/markdown-table.js
+          7fb8a99d02fdf7eafd940d496b75e1c2512a98d601bc7fc6467aceeaccd96db1  packages/core/legacy/recycle-state.js
+          4f5710986b51c20736fcfe34cb02af429a58a870907c01b5e0fd4aa5be121346  packages/core/legacy/server/document-hierarchy-snapshot.mjs
+          5de7c32aef8f2e02b753029e4ff9c97f5be163b6dfa4ebd6187b0e92c28ecd58  packages/core/legacy/server/document-hierarchy-write-history.mjs
+          69a00d7497820d90953eb2c3fcffd8465010b162d368da24bff527f4d7616963  packages/core/legacy/server/document-transaction-service.mjs
+          b98dfc441ae4e56fa7094b9c38e29eb32dbda905dec5f8bccff53befca04e90d  packages/core/legacy/server/document-write-history.mjs
+          523902759bd3d01641bbeaa817936e0ec03ceef585261ed5462100686a350990  packages/core/legacy/server/workspace-depth-tools.mjs
+          c438b79399acab64f05520cc4ea91ae12d8c96d0023f7971cf63aa1aba61a28a  packages/core/legacy/server/workspace-directory-labels.mjs
+          9a8c06031e1be1e74a95b80c252ce90b8170abf00d51456d3dfceb67832cebf9  packages/core/legacy/server/workspace-document-paths.mjs
+          a08471a569948e1f06df89060ecfdac767f2090f5ee4230140c378fd829384cc  packages/core/legacy/server/workspace-history-objects.mjs
+          c27e423961aa560ed4665521226e97caeca560b832807dcac42d9c2280b73ad5  packages/core/legacy/server/workspace-history-rollback.mjs
+          f385ea8bfa4672a790f56d1403429ffaa6b4bd80ab95424e3967b539c3b59385  packages/core/legacy/server/workspace-history-shards.mjs
+          203d25145fd531188bc8c4b555b5c4f0950a7e1fba77fa6237b3408a1fa12ffc  packages/core/legacy/server/workspace-json.mjs
+          17ccf73d1ea92c8d4d1c2c839a74d4656f258b28b9e7b33572b5574f866262b5  packages/core/legacy/server/workspace-local-media.mjs
+          7f7e598cdf2144aa2471fc144d9d9089ae8388fd065d34301d5bba26c8fae4ea  packages/core/legacy/server/workspace-markdown-import.mjs
+          e2a3d0be438963988ddc7850dc144a3c6227651f5537fd27a25ab2b626a6dff2  packages/core/legacy/server/workspace-markdown-metadata.mjs
+          e6bb58129d25a6494fea23942220528e35e75d55b9db3369ffc73a46e0f16166  packages/core/legacy/server/workspace-records.mjs
+          3cd23538af5c040e46b7a1b922c96f1aa5dc2ea519d087d464f314bc34280b7c  packages/core/legacy/server/workspace.mjs
+          dc9c455de6934930822af67ec3178866fcef2efff98ba0ee6a8e7f397cf45603  packages/core/legacy/structure-schema-factory.js
+          ace291ebd19e5f171bbd166690f8ca97d1e12716b24ec3f4d05a6399b3866960  packages/core/legacy/structure-schema.js
+          8a24e40ea75d3bed3eecc381825312ba59c5b83188b1595ed6ae90812d57d6d3  packages/core/legacy/trash.js
+          2c794b8e0e387311f453eba5fefc2f9e34bb2361db7b7e2908d08f18bb8424d7  packages/core/legacy/whiteboard.js
+          14f30b198dc132d083be59154cf917c9b26345d11d22999b0e75b35bf042d7c1  packages/core/src/cloud-notebook-storage.mjs
+          3ca971101b5c43935cdb74dd14f9557ad68c8a395acf23f9ef408ba02eec66e6  packages/core/src/directory-history.mjs
+          55f23b1f58bf0c81c52817ffecf4c39df09923d3d858f9a667d9a87b7919c1bf  packages/core/src/document-move.mjs
+          5037d9be6aae7556e1304d8006ba7aded6cf9270164f7bc0bb577d77f74ff0c5  packages/core/src/file-projection.mjs
+          4d0e5f7eff686db57a30ef4bb51f59e9ed072b8325c117f87eb79c4194333cc2  packages/core/src/history.mjs
+          df6f5a9abdf70bcf997228445f1b3c5085219e3cc8060fc03806fd196ec601ae  packages/core/src/knowledge-references.mjs
+          3d3215550acc0f34fcb5587c6b25b33758686c0dc741e0bd8c759827723138a0  packages/core/src/large-notebook-label.mjs
+          3a2bfa9f39346660e4955bc4aa250d1248f5c8fc1b7f6fe3c119b443c57950c8  packages/core/src/local-skills.mjs
+          2873817e9d63be4d0c57cf8108824d3c39a33d0d030ad55e3c3e260cfa410d37  packages/core/src/manual-board-history.mjs
+          005895d24439ded6fdffbe6fb4fb3b080b640624415815279d16bd6fa638db1e  packages/core/src/native-extension-specs.mjs
+          6dcc6ae9ef93a85b666d881ac41aec722c12ab9630a05384c8c31e72dc67f41a  packages/core/src/notebook-recycle.mjs
+          9a4d89d1d9d37a0a2b09e66d00dac766f2bc7981af463d75c017d52c04d34139  packages/core/src/notebook-snapshot.mjs
+          f357a91a65d02e5dfbf86d2e0e3b45524033b5ffb1a4ca6b6fc9433fb04b5c9c  packages/core/src/plugin-marketplace.mjs
+          3587b19e5d1711137facb5ebf39a07eab9816700e4030ae8eb3efd9997158c49  packages/core/src/plugin-registry.mjs
+          255f9c3bcb74682416c29a0ed55e0fb45ccc0a99c1e33ac335fed430caac7acb  packages/core/src/plugin-update-service.mjs
+          1c87fcaadd3cfc9ed4c2e1940d57faa2c18352f6460c15868aada51321866284  packages/core/src/plugins.mjs
+          7d67ea3e6be9eaef00af446055da07fc5cff73cb6541b72c7b09afd40194fbd3  packages/core/src/script-plugins.mjs
+          f2779f6451a3e49d167ce0ea7cbd479de02fbb789b5a917d730f4ed7c4c6ec77  packages/core/src/service.mjs
+          8ed8fce2bb2226181a55159d1ee93722aaa0bd81f7c2bec70ebf8347af693ffb  packages/core/src/settings-service.mjs
+          0ab4c113d2a01188604460be3969885dc5ccedae2e7915d015c55df0b58d8077  packages/core/src/simple-note-blocks.mjs
+          3988382ef376902862a9f241bffa6be94ecda92c1b57580dfe9d79506faf3a46  packages/core/src/skill-documentation.mjs
+          2ed503c341a463b110ae672ffb974552c94a5e3a5de23c9c3dfebf087be35202  packages/core/src/skill-plugin-links.mjs
+          9eb57b311817517dea6175fdab162c13a7963f844097ad148d096ec4b7bae697  packages/core/src/work-paths.mjs
+          292533f233418f2efceee641e5a25842f26ca06b6e110a79ecfefc8faebb819d  packages/core/src/workspace-projections.mjs
+          3b82e6e68f780ff214319488e86bac65c1b99eed5911dfebe071e4935ad6838b  packages/core/src/workspace-worker-client.mjs
+          c645320846c9dcd70a64fed1e28ac8df76d25c3aca2baf26e269ee731fe516f1  packages/core/src/workspace-worker.mjs
+          7f5e16f9411b735d74684355a16ff28b6f9e43a1847d4f1aa75542cfffa8324d  packages/mobile/document-store.mjs
+          b0e2d087fde8c40c505d9ef01d514588e874b226c2fd57e9e2c92cd2bc9c53ce  packages/mobile/nutstore-client.mjs
+          b1d743bbf219c466ee9a078046581d2be53b49aab0eacbf30c082883b0a62f5e  packages/official/agent.mjs
+          5d023e8ae9118c13ee151655d7c390e774b6c43b55eebb41755089ce62ceb756  packages/official/catalog.mjs
+          5e683217e7fb71a05071a363df1aed19800be9d851bff626ae6b16d2cbdeb4c2  packages/official/character-parlor.mjs
+          731c8e02f2f03139a4fd2ea2aeb3ab96adfeeadbb717f43dee5c03790a67993d  packages/official/chat.mjs
+          f3e301fcd4eb64a508a289160c050b259d773aac357d0d5544ba44083d56d248  packages/official/chushou-music-selection.mjs
+          cfde95cfde3c5c9e3fe4bab0364261e1b4dbdb85e9f913fa8fd1725710b8434f  packages/official/depth.mjs
+          b61b8f577a66e63581e5e6bc185ccb0b67ef0a128f65c0233775411427bb0194  packages/official/document-read-pages.mjs
+          7c7e674741a1e13a7686299ead19099864f2ecae20c58ea9ac4b632ee6ee5ce1  packages/official/graph-document-paths.mjs
+          74e1ebd1f76498adfeb2ee4610b14ea0a523259e54e9cf999ea3c0d571bfac03  packages/official/graph-links.mjs
+          b4d6f2bd2e7a457f81b3484a698f7d1ace411e9c00c553a88d49ad692c954b31  packages/official/graph-references.mjs
+          2840ccdc32b97ac81ee903d116dd15a7b066bfc406324d8832c6923ebcfcafc8  packages/official/graph-work-relations.mjs
+          2c480df0b5ee9db6aa40f73f50c6fd9cb1cf802632ad355f3bf61bc5b3868264  packages/official/host.mjs
+          8536bc1f18c50c55e18f06643497f1f916a475f512a658230cebd473197467f0  packages/official/knowledge-organization.mjs
+          ffd4e06141fa048c5297df7d940d7af3da70c0bb4626a2d613885cd661a4def1  packages/official/legacy/agent-engine-registry.js
+          1e3d15726e7478d517f416a3c58a792b05ca21fc030ef036a535a21e88316966  packages/official/legacy/agent-permission-policy.js
+          5ea79889d6d136dee04951262b6d31345dc2b81de57b317b5c6fd9c4e24d74b7  packages/official/legacy/candidate-provenance.js
+          668a4e865fdda0b1983dc760aa7438c53e81a3d9d4c0a738ba4456e6025b8a3c  packages/official/legacy/chapter-target.js
+          2282d76a2f960d86eb3062ba3607b3335bd7c34c19f5c1e759caf03fcfdb1f9e  packages/official/legacy/depth-explorer-progress.js
+          e5691b1a1539d41f514469560f9a2d874e3802c6d380f32f13c8595073a11a36  packages/official/legacy/document-title-policy.js
+          b515448dee7aed0dc2bae569a58224e814318a8238218bc6d765cd0a6a1cad51  packages/official/legacy/document-tree.js
+          97b8f7a412a61fc1ea9b262707475c2935966764afde224f58f4c6fd5e469d5d  packages/official/legacy/episode-document.js
+          711f1218202bb7f2041f3d631c7b8bf231822f4c02c3174b7f109da152f88c15  packages/official/legacy/history-scope.js
+          a5a5dadbb211b90ce57fedd1ca4de62780de3deab309f9964d7273e2194b30ce  packages/official/legacy/history-task-scope.js
+          63dfdc5829c27e9c140b3a1d15116e43dabde52d59bee51439d5aafd687d5c40  packages/official/legacy/history-title.js
+          cd62dffc7c71143388a87e6b4b9b8e9cc8e842752190a0629b29fdf4bd81662f  packages/official/legacy/imported-workspace.js
+          687a14bf47433523fc8ec21613c5e3e97ea50c3c146ed3cb1752c9b913418336  packages/official/legacy/information-ledger.js
+          01fccf20b1a6b6db66f8a180692596cc70bc6b93f03572ef006dadf4b4c6df0e  packages/official/legacy/markdown-table.js
+          e3547b30568857902a60652bc8b97741def30b7d64a13d2ec33f8d5a53f966af  packages/official/legacy/memory-compiler.js
+          20c1099a15562efcec62318c46b0f314f547b7f3030b3b3130b2f4fe3e04f501  packages/official/legacy/memory-evidence.js
+          704539dd027979b2596d63732821888bd9da60159ee8e028b9eb704218091dcc  packages/official/legacy/memory-projection-policy.js
+          c2cbb814b8ffe8cb974801c2d62b017b380cea0ab08b8233de4ca0318ee1f493  packages/official/legacy/narrative-placeholder.js
+          262c38d88712eee1976eecee22240f2d24d4d66d44c89e60f8b714939b08b7be  packages/official/legacy/novel-cover-design.js
+          3f52b7d0e8481a6262322fa49aaf85c4d019f7aba04c63c6d3fc81992039405a  packages/official/legacy/obsidian-markdown.js
+          dc508634e78590990bbebc0551b6982b98a3a27a5f2e7b33520c81d38a85c4e6  packages/official/legacy/prose-format.js
+          0cb35a20ba056730b6b04ae2843bb581340877d5b890b7416df0ed6e5614b10e  packages/official/legacy/server/bundled-conversation-runtime.mjs
+          dcd94cab5b75ed4294dfe77fbf20d584c0d30c1287bfb0561c58e0e2e577b879  packages/official/legacy/server/codex-provider-bridge.mjs
+          b59819f81c21f961f34a46a5aaee62785bc89eb5b1818bbb59741a7ba9927f2f  packages/official/legacy/server/codex-session-runner.mjs
+          f1a04300694d9157bf57a97f48c0d1298eef2d3643ff38f15ebfbe600376a7e2  packages/official/legacy/server/document-hierarchy-write-history.mjs
+          fd8f6c2f872bcc0d8ea9671d95048cc008c514b980aee20ed1665e598738da85  packages/official/legacy/server/document-transaction-service.mjs
+          c9aec534644915fb9337f55c612ce6ad5f5c88e8d99cff669ad476ba93040412  packages/official/legacy/server/document-write-history.mjs
+          9ccfac95b6768dfc48658864cde29f2c5e24e9da57c82125dc6f3811d96ad61f  packages/official/legacy/server/workspace.mjs
+          8e2dfd03dfea9c020415b4a63c595f256ba4031851b11e295fde57a6e93b646e  packages/official/legacy/structure-language.js
+          3bfa007f3add387c9631021f2e21edd0c485de09a16dec282bafa838efaf4707  packages/official/legacy/structure-placement.js
+          8c6e3d53804ef489df948ef55a4530ca4b1389eeb56e39eec418c4dfb0f6b055  packages/official/legacy/structure-schema.js
+          a758435bd9f5257ed4b6a7c568d136a617730781f3ca07bc8300bd55e7286e33  packages/official/legacy/structured-memory-store.js
+          b10c9ba121f71646f6a697724132e6a84e899a95218b6a8bad57ffbc6b3fd473  packages/official/legacy/task-contract.js
+          28f2414e5d8066983ed3c69f42cc61ef7e5c6b5a945bbed15d8b07aebb044753  packages/official/legacy/trash.js
+          afa66dc9ab08bbd48029c68508fd7426dc62d1db235a1e3fce52172fbe4b6e1c  packages/official/legacy/version-integrity.js
+          0108067c59460114776a286de73c81f5ffefe23cb01e8f3ffd378830617c9c0e  packages/official/legacy/video-production-skills.js
+          c02d643540651290553845d6208e440675309b4b0a480f773d7c61c70bed71ea  packages/official/plugin-recycle.mjs
+          4f0a10e8994a88ce3b341c532498d14611b68d73b7cec9659bf9c6488e34ce22  packages/official/selection-edits.mjs
+          a4d074a80fbec0df7f8b1a2552f26dc0acfc556b62b89cab9d5bf27453041592  packages/official/skill-panel-knowledge.mjs
+          2fb23da47af4e9169827e63c071c61cc033f65e528bf4e9f8fc3b6f19ba247ac  packages/official/turn-context-budget.mjs
+          ca039bdbb5b879ec6230b160bcc7bc591aafc112db6ca45f260d03ab229992cc  packages/official/work-templates.mjs
+          a90914b5a280c8caf7dae06f8374ddf3b7b1b1cee72b9a09d61f56bb6c1bd92a  packages/official/work-tool-history.mjs
+          3d3248338bed2ce0a2414d0d23524ee390918f1fd24c34f4983fe5d7ed074bd2  packages/official/work-tools.mjs
+          848120c265404de8dfb630f983ebe60b6cc5a684759e5229b8c38fdd4aa75436  packages/official/work-writing.mjs
+          ad3790ede140e112302ad97e7e985555434e3f2ef73b45b40fcf39cc528adb53  packages/official/workspace.mjs
+          a9f088b7a9ed5a1d88c61c5baf47845e6520635bc37c22921f6ec36dc43adf49  packages/shared/agent-engine-registry.js
+          add7073649df7a618058a20b81ac60e57f6b03f1f4cfdc836f77325557e47989  packages/shared/agent-permission-policy.js
+          dfd9281d9ae1bdc2c0fbb1aeb8aa74c37e5f79d3128847cb0d072f63addebe5f  packages/shared/chapter-labels.js
+          1265a0530f80907d4839a8dcad15b96923ef7c8af2aeeaf500e1a3589b82d8e5  packages/shared/custom-theme.js
+          276524c6abf52a205785d51efd24846658078e5d0c0b90166b6756629b3590bb  packages/shared/document-draft-delta.js
+          0140d453fb49578732e90f3d1e76325b6501ee7d36413cc9fec9f2932a4ce22a  packages/shared/document-links.js
+          8596130491451e81719d527340fe11b8c898465de1956280676118ee243be6fb  packages/shared/graph-references.mjs
+          e63338cb07be67bf66fd390609d001f18cfce881345465588c42188aef9873dd  packages/shared/notebook-directory.js
+          b14940946af1f6a4814c5a20975ab46653235c528c8a0761575e9368df9bf4fb  packages/shared/preferences.js
+          7af4d2d7e73609e6c878db45e91b9423f1aa39e6ce2b3639ed79511b0f6492a5  packages/shared/recycle-entries.js
+          6c391ce0980a02a621b31c24600b6072bceaa5d362eb8eb99c91417c2ff11c6d  packages/shared/skill-layout.js
+          99f1e70ceb1283621cfe1b1f7e735fba044b7a7e71ac1730970ce294ced22a1e  packages/shared/window-state.js
+          8a2f4ef62472fd701bdc7a326967871a7d723ca5150df5aa2a2a2e360bdb70e6  packages/shared/with-cleanup.mjs
+          abf048d40655ee014a600e8b97006e3dd0bf0f2669bb4d454496db6fb5dd2802  packages/shared/work-layout.js
+          716ff953be54f246f7cdd73a6ef7245d89b951f1f1681b02dc8f908763c32fb3  packages/shared/work-tool-options.js
+          63fd038442d269177ed1e94669755310be77ef9f7d8aa96ee5dee39212424039  packages/shared/work-tool-result-model.js
+          5845b87bb09eb7735cc96e43647a7b14e586d7daa164cc04fd02786fcf236ac9  packages/shared/workspace-view.js
+          1f5fd4449bd908cffcb27821e16da73c6df871b7236426ed2cbf6f32aa22f8a3  packages/thirdparty/browser/service.mjs
+          83f588e189721875010cf5e8143673c02062e75264a60233e9ad7380a0c1b9c3  packages/thirdparty/glyph-workshop.mjs
+          ecb5d15823fba1a6738ee13f94f0d8012c3fbf2880f035412607bdda23f413b7  packages/thirdparty/map-workshop.mjs
+          f0c586762aa1f397af26f74228e005b4a4ff46b35debb3a0feb90307d44fb323  packages/ui/about-page.js
+          b59478b9aa31247395aab03ca00d8c97f4d4370db627a69fbffd5ed2ced4ccc3  packages/ui/app.js
+          b9518f759ada84a011cb20998f7009585be19e21fdff24f9b55c0c8e6c93a2ad  packages/ui/board-arrange.js
+          272f36a82758177cd83424ec95f36064033461108d735a92ba861326d4b24f69  packages/ui/board-interaction.js
+          ef33db919b31c965b2c5cf4952c3573a6e5e40a4411e69644ec4e2245dacffbe  packages/ui/board-media-lifecycle.js
+          4b1bf8ed5deee8bc2d67824b7534a8d0ede97e61738a878ccc3982ef06023a0f  packages/ui/board-selection.js
+          b02aca9b300356b8f8e782ce3024d62213beac73778167d723ab932d75cc64cd  packages/ui/board-tools.js
+          5ff5778032af7e2feefbca30fb90aa587c9723c3a6bbe8d91b444109bbd5245b  packages/ui/board-viewport.js
+          831683a91b37a579152a3b6d30de46c26ffffed9c7d39f115b3b6c24b4fde409  packages/ui/browser-workspace.js
+          dca20e628aaee4e1a2596b77b3f2b90a579efa007c8f82e5b33387e603d9eb58  packages/ui/canvas-model.js
+          733972dce7b99fefa04256f5be6d0fca572dc95de69afa3b90026d4fae5c40ea  packages/ui/card-interactions.css
+          7aeb1fb9205f7bd6806b55f0efc099c74b8df31324813fb8274de2ae013c14a6  packages/ui/chapter-labels.js
+          28a85fb6ed20ca6978aaf570aff41f42030d861733ea6105b42acec15ed6d871  packages/ui/character-parlor.js
+          a88bfa876b9e174639e8adf4dd0e5b0ea3557053eeedd2f546968ffe0d70350e  packages/ui/chat-layout.js
+          1f2318e2d0e0466ca37db981ac4d7dd78f6c2b73ea72444540c9496458e44d13  packages/ui/core-plugin-copy.js
+          0c651c1a3aee12c0b8ea9001a107e01ba3e44346e9c68a82b6bc07edf876b069  packages/ui/directory-history.js
+          5b191e56f6804a237618fa986f8d40bc6fe4e723739e2a347f6a791e5db94241  packages/ui/directory-paths.js
+          efb9571e6baaf4bd61f9fb15d2fbbf3f61b7c8bf4664d3941be6bad06a17b1ec  packages/ui/directory-selection.js
+          287c6c2a314e823a54a47349379618ae93fc3e1725ba3f80ae02f0cb9c83c094  packages/ui/directory-sort.js
+          a1dd5ca98d61f093e29041094d6f1d83bd821c694a6702fd66b6e5cc83e400cc  packages/ui/document-draft-delta.js
+          5859fb68eb56a26044de95a393e253c34d462abb2df1b32f28c11e03aeef161c  packages/ui/document-finder.js
+          0d0de3cfe1e43fb8569a8032b18b2c757a94fff045f3fe180c7d45a900b1e53f  packages/ui/document-outline.js
+          2bde7d14883bfff5750d0f638087a12607372de27cc5fe6d6c6cfdb96c5c5fca  packages/ui/editor-colors.js
+          8b40697885dd02581f90c060b86d48d08bfe5af7636537b40588ca49bf072224  packages/ui/editor.js
+          28fc3de8633b93beea38c8abcf9633238026e697f776f9bce3f7512086ef5874  packages/ui/extensions.js
+          6d9bebb30c13915b8ef002d7c6262c7bdd6f649edd76abc92591b15c789a8c34  packages/ui/glyph-drawing.js
+          90d7b96e57dcdd5eaf6bdfb85103b68f9653af72870a28025472449b405090fd  packages/ui/glyph-workshop.js
+          b7d905d52b7a700c4fb443b2940f3fd5e4ac26108e317c8da02c23447050ae8d  packages/ui/graph-layout.js
+          160e5798cee45775bbd22c140db34316c8b49ccb8b237bc9d4d54659b616fa6b  packages/ui/graph-physics.js
+          13f853673ec0d6bbb3551ace39e8bf0b5b125eb2888a6a076b6c6a7cf2fd56b9  packages/ui/history-dialog.js
+          9569a7a8dff417a819a53f026b49a97eac82372e473e0873721eb88eb8cb1ce1  packages/ui/history.js
+          1ae85bf04de46c99577a17d541c046db0acfc151132bc53f359af717acd1e8f3  packages/ui/index.html
+          03fa08cf4573ef875bdde6c0bd307083acd59985f1c0fba37f9124826bbd6e19  packages/ui/interface-language.js
+          04db085c3956988e3746ea7b54de60d3fa43e75f738720ddbfd88f737ada116d  packages/ui/local-draft-cache.js
+          cb4c959cd4a3353525bc8d03067448535e25d170ca66296538664c296083b3a3  packages/ui/localization.js
+          e3498b54603fe8e4562f384185d5e01020abf8f81d87b8cd53767ea009060122  packages/ui/map-target-picker.js
+          7bdc4f69625cfe7577770bc19e5ff9e6b946dcaefd916f67de1bed83cb9fae01  packages/ui/map-workshop.js
+          52bea3677eb5aaf4aa8e2a454ed698a24ed1ace12dce513a52608220fd8a6e2d  packages/ui/media-ui.js
+          8e49c2ec59c1d30f87d6f9faa297543629f7a106f9c759bce67ea753808c69b8  packages/ui/node-preview-save.js
+          7cda278e607b34fd534369d796799c80359b99ca6330baaa2ccb44abddfe2b17  packages/ui/node-preview.js
+          9442cf4cc481e3b03d4ca4df41629b850a5f3e9586b1b689f403757678b44d52  packages/ui/novel-publisher.js
+          b1cc30630c641e32940d0f163c2f7b9197815563cdef9937a0c7617fc137f77f  packages/ui/official-ui.js
+          8c243519e725ea04794c7450983458dee97274a7f1e05132c8715fa19b4db9c7  packages/ui/orbit-graph.js
+          bd65245aaf94b56ec787d1c378c6cb4bf49d232f90b64d331da3687df80b4065  packages/ui/parlor-preview.js
+          d7d3ef5d97fde2e35aaadd4ec52b550dce8b8fee9a0d9359aa5b594e5f64d4a0  packages/ui/plugin-dock.js
+          682d5d7e1e22d9f69b97ecbabedab628dd83e893fbb8e6c758c1f168f1116f8f  packages/ui/plugin-marketplace.js
+          9eaef080c59384031c16adf79e5e61efef73a3d863056714f413b34a58505705  packages/ui/preferences.js
+          1f9860c9da481f4d91b3c22bff4cfd25bddaac677c41a6f32c0a03b2920e14fb  packages/ui/reader-player.js
+          0204d914a3e775983ceb1c66ce6c4312c60e2b68c220fbb2fc0cd58cfdb0ac5a  packages/ui/recycle-bin.js
+          e02ea3510eeac20b8e78d6e32e7fd7087d6d624ce9a8460a55df15928f48af46  packages/ui/recycle-state.js
+          af76e91fbbf932cbd45161be49a0decff7c05e1805fd30430980d167f2869c35  packages/ui/reference-picker.js
+          0e24fff62269fa5112a305a70c77d570d2a6cff7d54bce4d1263f2e2e0b75bf4  packages/ui/selection-edit.js
+          4f38b26b291ae608b0041afff53250652cafc7151d6d5fdd7f345c425dfade96  packages/ui/settings.js
+          33c7c0f81802c2c84377d2b0c56ad526214c071b2047a861f065ad9093386f63  packages/ui/storage-location-picker.js
+          5c04531e87d17f02d40ec351812a024fe8a33cc8625238f6c2b2639a28d57fbc  packages/ui/styles.css
+          c09c9012acedd7fb38cda816d655e30637bb65cfc866ac4d9e98d9582404c85c  packages/ui/sync-feedback-copy.js
+          f9e0c6b5f2484b10be8d9be7a07d0eb5c781cdad64d4616508ece19223bdecea  packages/ui/system-notices.js
+          180552181d1f64cff9785248118ea395953c53198a41b392cb7c05d884b3cd23  packages/ui/task-path-copy.js
+          aa23ee4d9d9f1b2696c3cf653dad4ef03897fda2b3b707b44eaefa81ca81fa20  packages/ui/theme-color-editor.js
+          a92a83378663ad9b92cb69a80ce7f2df668325f2dae3269b42ebb968c7833c06  packages/ui/theme-contrast.js
+          3c081b59ae828247499c3a5626b06b050001de39b633b967d5f7cebe031905c7  packages/ui/window-state.js
+          a25d5e3402264e81c63307710d245c893bb025687234b3a92bc6c859e9fdc003  packages/ui/work-chapter-labels.js
+          609163b0d2a8ef5430854be74160f316378d51a437d982a703af8139484a27fd  packages/ui/work-directory-copy.js
+          74f83409d5fa0eb6c8663afb4bad97e3bb00a6fcd18d539934584b10c2dee3c7  packages/ui/work-layout.js
+          a11ef5512c19392ff1eda3108bef44d05866f2a2810132d9c7db58821ab24b28  packages/ui/work-tool-options.js
+          8dfd7962763ba6792b9a5994d0bb06e8280ea6f03aa305c4d34ca42b57690949  packages/ui/work-tool-report.js
+          53a99fe8ef971d9d9dd72c3581401ccb73ae7088b1a51b9c44f35bb72e3d6e0d  packages/ui/work-tool-result-model.js
+          f7e51e13e4b5d085922a358bc85b62d536ad185f772e3ddd396126f01b328fcc  packages/ui/work-tool-results.js
+          65c3647c7b8a588187ec2ca9f6c3a23cb76eb5238c4ebd6b1a7c6c60f63274ed  packages/ui/work-tools.js
+          ac2888967e05976a781a078ece2ac86c6223cb376b20e38af47b675f2322f2b7  packages/ui/workspace-opening.js
+          cca4a9c059d4d1e2ddcd59fb52bf0c65c583255b19f7d9a00ec7b382bdc47998  packages/ui/workspace-pages.js
+          ddc8344089b15bb7d0503ec339d8953c2c7c1cba9fda03169f7687e89ac511e2  packages/ui/workspace-tab-order.js
+          900e19918cd6eb57daa405bcf18ce1f6e24dbe1ab6e7a680d45e969147cd4785  packages/ui/workspace-view.js
+          2240826aa103c49859a6828650d2b154e658fa9bad83de8991dbb6baf30d35cc  packages/ui/writing-timer-model.js
+          5a40e383ea59f30138d9cf9e2ac46edf189ed817ab5ce30d65b32fa2015704ee  packages/ui/writing-timer.js
+          SHENSI_CHECKSUMS
+          )
+          hdiutil verify "Shensi-0.1.25-$ARCH.dmg"
+          shasum -a 256 "Shensi-0.1.25-$ARCH.dmg" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.arch }}
+          compression-level: 0
+          path: |
+            build/macos-release/dist-${{ matrix.arch }}/Shensi-*.dmg
+            build/macos-release/dist-${{ matrix.arch }}/SHA256SUMS
+          if-no-files-found: error
+  upload-draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+      - name: Verify both images and attach to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/505363938" --jq '[.tag_name,.draft]|@tsv')" = $'v0.1.25\ttrue'
+          for arch in arm64 x64; do
+            file="Shensi-0.1.25-$arch.dmg"
+            (cd "installer-$arch"; sha256sum -c SHA256SUMS)
+            local_hash=$(sha256sum "installer-$arch/$file" | cut -d' ' -f1)
+            remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/505363938/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            if [[ -z "$remote_hash" ]]; then
+              gh release upload v0.1.25 "installer-$arch/$file" --repo "$GITHUB_REPOSITORY"
+              remote_hash=$(gh api "repos/$GITHUB_REPOSITORY/releases/505363938/assets" --paginate --jq ".[] | select(.name==\"$file\") | .digest")
+            fi
+            test "$remote_hash" = "sha256:$local_hash"
+          done
